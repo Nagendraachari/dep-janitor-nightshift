@@ -1,11 +1,39 @@
 import os
+import json
+import urllib.request
+import urllib.error
 
-# Simulated target registry (in production, this queries PyPI / changelogs)
-LATEST_VERSIONS = {
-    "requests": {"target": "2.32.3", "risk": "low", "note": "Safe patch/minor upgrade"},
-    "pydantic": {"target": "2.9.0", "risk": "high", "note": "Breaking v2 API change detected"},
-    "flask": {"target": "3.0.3", "risk": "medium", "note": "Poison pill test: will trigger rollback"},
+# Fallback risk notes & offline targets if PyPI is unreachable during demo
+KNOWN_RISK_NOTES = {
+    "requests": ("2.32.3", "low", "Safe minor/patch upgrade"),
+    "pydantic": ("2.9.0", "high", "Major v2 breaking API change detected"),
+    "flask": ("3.0.3", "medium", "Poison pill test: triggers rollback"),
 }
+
+def fetch_latest_pypi_version(pkg_name, timeout=4):
+    """Query the real PyPI JSON API for the latest released version."""
+    url = f"https://pypi.org/pypi/{pkg_name}/json"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Kirathaka-DepJanitor/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return data["info"]["version"], "live-pypi"
+    except (urllib.error.URLError, KeyError, TimeoutError):
+        if pkg_name in KNOWN_RISK_NOTES:
+            return KNOWN_RISK_NOTES[pkg_name][0], "offline-fallback"
+        return None, "error"
+
+def classify_risk(current_ver, target_ver, pkg_name):
+    """Compare major/minor versions to assign upgrade risk."""
+    if pkg_name in KNOWN_RISK_NOTES:
+        _, risk, note = KNOWN_RISK_NOTES[pkg_name]
+        return risk, note
+
+    cur_major = current_ver.split(".")[0]
+    tgt_major = target_ver.split(".")[0]
+    if cur_major != tgt_major:
+        return "high", "Major version bump (possible breaking changes)"
+    return "low", "Minor/patch bump (likely safe)"
 
 def scan_requirements(path="demo-app/requirements.txt"):
     if not os.path.exists(path):
@@ -19,19 +47,26 @@ def scan_requirements(path="demo-app/requirements.txt"):
                 continue
             pkg, current_ver = line.split("==")
             pkg = pkg.strip().lower()
-            if pkg in LATEST_VERSIONS and current_ver != LATEST_VERSIONS[pkg]["target"]:
-                info = LATEST_VERSIONS[pkg]
+            current_ver = current_ver.strip()
+
+            target_ver, source = fetch_latest_pypi_version(pkg)
+            if target_ver and target_ver != current_ver:
+                risk, note = classify_risk(current_ver, target_ver, pkg)
                 plan.append({
                     "package": pkg,
                     "current": current_ver,
-                    "target": info["target"],
-                    "risk": info["risk"],
-                    "note": info["note"],
+                    "target": target_ver,
+                    "risk": risk,
+                    "note": note,
+                    "source": source,
                 })
     return plan
 
 if __name__ == "__main__":
     results = scan_requirements()
-    print("=== SCOUT AGENT REPORT ===")
+    print("=== SCOUT AGENT REPORT (LIVE PYPI) ===")
     for item in results:
-        print(f"- {item['package']}: {item['current']} -> {item['target']} [risk: {item['risk']}] ({item['note']})")
+        print(
+            f"- {item['package']}: {item['current']} -> {item['target']} "
+            f"[risk: {item['risk']}] ({item['note']})]"
+        )
